@@ -1,0 +1,115 @@
+---
+title: "Project"
+author: "吳睿芸"
+date: "2024-12-07"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+library(readxl)
+data = read_xlsx("D:/1 清大/大四上/統計學習/期末報告/Depression Professional Dataset.xlsx")
+set.seed(1)
+
+# 分割數據集
+train_indices = sample(1:nrow(data), size = 0.7 * nrow(data))
+train = data[train_indices, ]
+test = data[-train_indices, ]
+
+head(train_indices)
+head(train)
+head(test)
+```
+# Part2 regression
+## Logistic Regression
+```{r} 
+# step()
+log_model_interaction = glm(Depression ~ .^2, data = train)
+stepwise_model = step(log_model_interaction)
+summary(stepwise_model)
+```
+
+```{r}
+library(glmnet)
+# all variables
+log_model = glm(Depression ~ ., data = train, family = binomial)
+summary(log_model)
+log_pred = predict(log_model, newdata = test, type = "response")
+log_pred_class = ifelse(log_pred > 0.5, 1, 0)
+table(log_pred_class, test$Depression)
+
+# no gender, family _history
+log_model_2 = glm(Depression ~ age + pressure + satisfaction + sleep + habits + suicidal + workhours + financial, data = train, family = binomial)
+summary(log_model_2)
+log_pred_2 = predict(log_model_2, newdata = test, type = "response")
+log_pred_class_2 = ifelse(log_pred_2 > 0.5, 1, 0)
+table(log_pred_class_2, test$Depression)
+
+```
+
+## LASSO
+```{r}
+x_train = model.matrix(Depression ~ ., train)[, -1]
+y_train = train$Depression
+x_test = model.matrix(Depression ~ ., test)[, -1]
+y_test = test$Depression
+x5 = scale(x_train)
+x6=scale(x_test)
+
+cv_lasso = cv.glmnet(x5, y_train, alpha = 1, family = "binomial")
+lasso_model <- glmnet(x5, y_train, alpha = 1, lambda = cv_lasso$lambda.min, family = "binomial")
+
+# 提取模型係數
+lasso_coefficients <- coef(lasso_model)
+print(lasso_coefficients)
+
+lasso_pred = predict(cv_lasso, s = cv_lasso$lambda.min, newx = x6)
+lasso_class = ifelse(lasso_pred > 0.5, 1, 0)
+table(lasso_class, y_test)
+
+
+
+```
+
+
+
+## Ridge Regression
+```{r}
+cv_ridge_model = cv.glmnet(x5, y_train, alpha = 0, family = "binomial")
+cv_ridge_model
+ridge_model <- glmnet(x5, y_train, alpha = 0, lambda = cv_ridge_model$lambda.min, family = "binomial")
+r_coefficients <- coef(ridge_model)
+print(r_coefficients)
+
+ridge_pred = predict(cv_ridge_model, s = cv_ridge_model$lambda.min, newx = x6)
+ridge_pred = as.vector(ridge_pred)
+ridge_class = ifelse(ridge_pred > 0.5, 1, 0)
+table(ridge_class,y_test)
+
+ridge_recall = table(ridge_class,y_test)[2,2]/ (table(ridge_class,y_test)[1,2] + table(ridge_class,y_test)[2,2])
+ridge_recall
+```
+
+```{r}
+# weight
+class_weight = ifelse(y_train == 0, 1 / sum(y_train == 0), 1 / sum(y_train == 1))
+
+# modify
+cv_ridge_model_2 = cv.glmnet(x5, y_train, alpha = 0, family = "binomial", weights = class_weight)
+cv_ridge_model_2
+
+
+ridge_pred_2 = predict(cv_ridge_model_2, s = cv_ridge_model_2$lambda.min, newx = x6)
+ridge_pred_2 = as.vector(ridge_pred_2)
+ridge_class_2 = ifelse(ridge_pred_2 > 0.5, 1, 0)
+table(ridge_class_2,y_test)
+
+ridge_recall_2 = table(ridge_class_2,y_test)[2,2]/ (table(ridge_class_2,y_test)[1,2] + table(ridge_class_2,y_test)[2,2])
+ridge_recall_2
+```
+
+
+

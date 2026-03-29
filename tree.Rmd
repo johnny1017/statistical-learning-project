@@ -1,0 +1,276 @@
+---
+title: 'Part 4: Model Training'
+date: "2024-12-07"
+output:
+  pdf_document: default
+  html_document: default
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r include=FALSE}
+library(tidyverse)
+library(caret)
+library(xgboost)
+library(randomForest)
+library(MLmetrics)
+library(fastDummies)
+```
+
+```{r echo=FALSE, include=FALSE}
+data <- read_csv("final_project_data.csv")
+data <- data %>%
+  mutate(Depression = as.factor(Depression),
+         gender = as.factor(gender),
+         habits = as.factor(habits),
+         sleep = as.factor(sleep),
+         suicidal = as.factor(suicidal),
+         family_history = as.factor(family_history))
+summary(data)
+```
+
+```{r echo=FALSE}
+set.seed(1)
+train_indices <- sample(1:nrow(data), size = 0.7 * nrow(data))
+train <- data[train_indices, ]
+test <- data[-train_indices, ]
+x_train <- train %>% select(-Depression)
+y_train <- train$Depression
+x_test <- test %>% select(-Depression)
+y_test <- test$Depression
+```
+
+## Random Forest 
+
+This section involves training and optimizing a Random Forest classifier by adjusting multiple hyperparameters. The Random Forest approach leverages ensembles of decision trees, reducing variance and improving predictive performance compared with a single decision tree. By systematic tuning hyperparameters, we aim to minimize out-of-bag (OOB) error.  
+
+To begin with, we explicitly factor the target variable into two classes, "0" and "1," to ensure the Random Forest algorithm treats the problem as classification. After this, a grid of hyperparameters is defined, exploring various values for the hyperparameters of our interest:  
+
+* **mtry**: number of variables considered at each split
+* **ntree**: number of ensembled trees
+* **nodesize**: minimum terminal node size 
+* **maxnodes**: maximum number of terminal nodes 
+* **classwt**: weights of each class; by adjusting class weights for majority and minority classes, we improve the model in terms of addressing class imbalance (which is a problem in our case), and potentially improve sensitivity of the model for the underrepresented category
+
+Each hyperparameter combination is tested by training a Random Forest model with the specified parameters. OOB error rates are recorded for every combination. After training all configurations, the combination yielding the lowest OOB error is identified. This ensures the final model is as accurate and generalizable as possible, given the hyperparameter search space. The optimal parameters are then used to train the final Random Forest.  
+
+The final model's summary highlights key performance metrics, while the variable importance plot identifies the predictors that most significantly influence decision-making splits. Additionally, a tree graph is plotted to provide a clearer visualization of the model's decision pathways.
+
+```{r echo=FALSE}
+y_train <- factor(y_train, levels = c("0", "1"))
+
+rf_grid <- expand.grid(
+  mtry = c(2, 4, 6, 8),  
+  ntree = c(300, 400, 500, 600, 700),  
+  nodesize = c(1, 3, 5, 7),  
+  maxnodes = c(10, 20, 30, 50, 70),
+  classwt_majority = c(1), 
+  classwt_minority = c(3, 6, 9, 12) 
+)
+
+set.seed(1)
+results <- list()
+
+for (i in 1:nrow(rf_grid)) {
+  params <- rf_grid[i, ]
+  
+  class_weights <- setNames(
+    c(params$classwt_majority, params$classwt_minority), 
+    levels(y_train)
+  )
+  
+  rf_model <- randomForest(
+    x = x_train,
+    y = y_train,
+    mtry = params$mtry,
+    ntree = params$ntree,
+    nodesize = params$nodesize,
+    maxnodes = params$maxnodes,
+    classwt = class_weights,
+    importance = TRUE
+  )
+  
+  oob_error <- rf_model$err.rate[params$ntree, "OOB"]
+  results[[i]] <- cbind(params, oob_error = oob_error)
+}
+
+rf_results <- do.call(rbind, results)
+best_rf <- rf_results[which.min(rf_results$oob_error), ]
+
+final_mtry <- best_rf$mtry
+final_ntree <- best_rf$ntree
+final_nodesize <- best_rf$nodesize
+final_maxnodes <- best_rf$maxnodes
+final_classwt_majority <- best_rf$classwt_majority
+final_classwt_minority <- best_rf$classwt_minority
+
+final_class_weights <- setNames(
+  c(final_classwt_majority, final_classwt_minority), 
+  levels(y_train)
+)
+
+final_rf_model <- randomForest(
+  x = x_train,
+  y = y_train,
+  mtry = final_mtry,
+  ntree = final_ntree,
+  nodesize = final_nodesize,
+  maxnodes = final_maxnodes,
+  classwt = final_class_weights,  
+  importance = TRUE
+)
+
+print(final_rf_model)
+importance(final_rf_model)
+varImpPlot(final_rf_model)
+plot(final_rf_model)
+```
+
+## XGBoost 
+
+This section involves the training and optimization process of an XGBoost classifier. XGBoost constructs decision trees sequentially, where each tree aims to correct the errors of its predecessor by minimizing a specified loss function through gradient-based optimization.  
+
+We begin with transforming the target variable, **Depression**, into a binary factor. A preprocessing function is subsequently defined to handle the feature matrix, employing one-hot encoding to convert categorical variables into numeric representations. To mitigate multicollinearity, the first dummy variable for each categorical column is removed, and the original categorical columns are excluded from the transformed dataset. The preprocessed data is then converted into a numeric matrix format, which ensures compatibility with XGBoost’s computational requirements. The target variable is further encoded into numeric format, where `"Class0"` and `"Class1"` are mapped to `0` and `1`, respectively, making the data suitable for gradient-boosted binary logistic regression. These processed feature matrices and corresponding numeric labels are stored in **xgb.DMatrix** objects, which serve as optimized data structures tailored for XGBoost.  
+
+The hyperparameter tuning process is designed to systematically explore a range of values for several critical parameters, including:
+
+* **eta**: learning rate
+* **max_depth**: maximum depth of the decision trees
+* **gamma**: minimum loss reduction for a split of the decision trees
+* **colsample_bytree**: fraction of features used for constructing each decision tree
+* **min_child_weight**: minimum sum of instance weights in a child node
+* **subsample**: fraction of samples used for training each tree
+* **scale_pos_weight**: class weighting factor to address class imbalance
+
+These hyperparameters are defined in a grid format to facilitate an exhaustive grid search. For each combination of hyperparameters, cross-validation is conducted using a 5-fold stratified approach to maintain class balance in the training and validation splits (since we have a severely imbalanced dataset). The evaluation metric, AUC (Area Under the Curve), is employed to assess the model's discriminatory power, with early stopping implemented to terminate training after 20 rounds of no improvement, thereby preventing the model from overfitting.  
+
+The hyperparameter combination yielding the highest mean AUC across folds is identified as optimal. The corresponding number of boosting rounds from cross-validation is also recorded to avoid unnecessary iterations during final training. Using these optimal parameters, the final XGBoost model is trained on the full training dataset. This process ensures that the model is both robust and well-suited to the specific characteristics of the data, particularly the severe class imbalance. The final model’s summary provides a comprehensive overview of its performance, while the methodological approach guarantees reproducibility and effectiveness in addressing the problem.
+
+```{r echo=FALSE}
+y_train <- factor(train$Depression, levels = c("0", "1"), labels = c("Class0", "Class1"))
+y_test <- factor(test$Depression, levels = c("0", "1"), labels = c("Class0", "Class1"))
+
+preprocess_data <- function(data) {
+  data_encoded <- dummy_cols(
+    data, 
+    remove_first_dummy = TRUE,      
+    remove_selected_columns = TRUE  
+  )
+  
+  return(as.matrix(data_encoded))   
+}
+
+x_train_processed <- preprocess_data(x_train)
+x_test_processed <- preprocess_data(x_test)
+
+y_train_numeric <- as.numeric(y_train) - 1  
+y_test_numeric <- as.numeric(y_test) - 1
+
+dtrain <- xgb.DMatrix(data = x_train_processed, label = y_train_numeric)
+dtest <- xgb.DMatrix(data = x_test_processed, label = y_test_numeric)
+
+xgb_grid <- expand.grid(
+  eta = c(0.01, 0.1, 0.2),
+  max_depth = c(3, 5, 7),
+  gamma = c(0, 1, 3),
+  colsample_bytree = c(0.6, 0.8, 0.9),
+  min_child_weight = c(1, 3, 5),
+  subsample = c(0.8, 1.0),
+  scale_pos_weight = c(8, 10, 12)
+)
+
+best_params <- list()
+best_auc <- -Inf
+
+set.seed(1)
+for (i in 1:nrow(xgb_grid)) {
+  params <- list(
+    objective = "binary:logistic",
+    eval_metric = "auc",
+    eta = xgb_grid$eta[i],
+    max_depth = xgb_grid$max_depth[i],
+    gamma = xgb_grid$gamma[i],
+    colsample_bytree = xgb_grid$colsample_bytree[i],
+    min_child_weight = xgb_grid$min_child_weight[i],
+    subsample = xgb_grid$subsample[i],
+    scale_pos_weight = xgb_grid$scale_pos_weight[i]
+  )
+  
+  cv_results <- xgb.cv(
+    params = params,
+    data = dtrain,
+    nrounds = 500,                   
+    nfold = 5,                       
+    stratified = TRUE,               
+    verbose = FALSE,                
+    early_stopping_rounds = 20        
+  )
+  
+  mean_auc <- max(cv_results$evaluation_log$test_auc_mean)
+  if (mean_auc > best_auc) {
+    best_auc <- mean_auc
+    best_params <- params
+    best_nrounds <- cv_results$best_iteration
+  }
+}
+
+set.seed(1)
+final_xgb_model <- xgboost(
+  data = dtrain,
+  nrounds = best_nrounds,
+  params = best_params,
+  verbose = FALSE  
+)
+
+print(final_xgb_model)
+importance <- xgb.importance(model = final_xgb_model)
+print(importance)
+xgb.plot.importance(importance)
+```
+
+## Model Performance Evaluation
+
+This section evaluates the Random Forest and XGBoost models using their predictions on the test dataset. Several performance metrics are calculated to assess the classification effectiveness of each model. This involves generating predicted probabilities, converting these into class predictions, and comparing the predictions with the actual labels in the test dataset.  
+
+For the Random Forest model, predicted probabilities for each class are obtained, and class predictions are subsequently generated by applying a threshold of 0.5 to the probabilities corresponding to ***Class1**. Similarly, for the XGBoost model, predicted probabilities are obtained and are also thresholded at 0.5 to classify each observation into **Class1** or **Class0**. The true test labels, y_test, are explicitly converted into a factor with levels **Class0** and **Class1** to ensure consistency during evaluation.  
+
+Confusion matrices are constructed for both models, where predictions are compared against the true labels. The positive class is explicitly specified as **Class1** to calculate numerous metrics such as **sensitivity**, **specificity**, and **balanced accuracy**. This allows for a direct comparison of how well each model identifies the minority class.  
+
+To further evaluate the models, the **AUC (Area Under the Receiver Operating Characteristic Curve)** and **F1 score** are calculated. For AUC, the predicted probabilities of the positive class are extracted, and their correspondence with the true labels is assessed. The F1 score is computed to capture the balance between precision and recall, particularly focusing on the minority class. These metrics provide a comprehensive understanding of each model's predictive performance, especially in handling imbalanced data.  
+
+The evaluation results, including the confusion matrices and F1 scores, are displayed for both models. In this case, the XGBoost model outperforms the Random Forest model with a slighlty higher F1-score of 0.7717, while the latter has a F1-score of 0.7227.
+
+```{r echo=FALSE}
+rf_preds_prob <- predict(final_rf_model, newdata = x_test, type = "prob")
+rf_preds <- ifelse(rf_preds_prob[, "1"] > 0.5, "Class1", "Class0")
+
+xgb_preds_prob <- predict(final_xgb_model, newdata = xgb.DMatrix(data = x_test_processed))
+xgb_preds <- ifelse(xgb_preds_prob > 0.5, "Class1", "Class0")
+
+y_test <- factor(y_test, levels = c("Class0", "Class1"))
+
+rf_cm <- confusionMatrix(factor(rf_preds, levels = levels(y_test)), y_test, positive = "Class1")
+xgb_cm <- confusionMatrix(factor(xgb_preds, levels = levels(y_test)), y_test, positive = "Class1")
+
+rf_cm
+xgb_cm
+```
+
+```{r echo=FALSE}
+rf_f1 <- F1_Score(y_pred = rf_preds, y_true = y_test, positive = levels(y_test)[2])
+xgb_f1 <- F1_Score(y_pred = xgb_preds, y_true = y_test, positive = levels(y_test)[2])
+
+cat("Random Forest F1:", rf_f1, "\n")
+cat("XGBoost F1:", xgb_f1, "\n")
+```
+
+
+
+
+
+
+
+
+
